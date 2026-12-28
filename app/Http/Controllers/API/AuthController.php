@@ -190,6 +190,101 @@ class AuthController extends Controller
         return $this->semestaLogin($request);
     }
 
+    /**
+     * Login SSO SEMESTA (OAuth2 authorization code + PKCE).
+     *
+     * Frontend menukar authorization code menjadi access token, lalu mengirim access token ke sini.
+     * Identitas TIDAK diambil dari body request: backend memverifikasinya sendiri ke
+     * SEMESTA /api/sso/v1/userinfo, sehingga data pengguna tidak bisa dipalsukan oleh klien.
+     */
+    public function loginSemestaSso(Request $request)
+    {
+        $validation = Validator::make($request->all(), [
+            'access_token' => 'required|string|max:4096',
+        ], ['required' => ':attribute wajib diisi.', 'string' => ':attribute harus berupa teks.'], [
+            'access_token' => 'Access token',
+        ]);
+        if ($validation->fails()) {
+            return $this->authFailure('VALIDATION_FAILED', 422, $validation->errors()->toArray());
+        }
+
+        $userinfoUrl = config('services.semesta.sso_userinfo_url');
+        if (! $userinfoUrl) {
+            return $this->authFailure('PROVIDER_UNAVAILABLE', 503);
+        }
+
+        try {
+            $response = Http::acceptJson()->withToken($request->access_token)
+                ->connectTimeout(5)->timeout(15)
+                ->get($userinfoUrl);
+        } catch (ConnectionException $exception) {
+            return $this->authFailure('PROVIDER_UNAVAILABLE', 503);
+        }
+
+        if (! $response->successful()) {
+            if ($response->serverError() || $response->status() === 429) {
+                return $this->authFailure('PROVIDER_UNAVAILABLE', 503);
+            }
+
+            return $this->authFailure('INVALID_CREDENTIALS', 401);
+        }
+
+        $info = $response->json();
+        $nip = is_array($info) && ! empty($info['nip']) ? (string) $info['nip'] : null;
+        $semestaUsername = is_array($info) && ! empty($info['username']) ? (string) $info['username'] : null;
+        $username = $nip ?? $semestaUsername;
+        if (! is_array($info) || empty($info['sub']) || ! $username || empty($info['name'])) {
+            return $this->authFailure('PROVIDER_INVALID_RESPONSE', 502);
+        }
+        $email = ! empty($info['email']) && filter_var($info['email'], FILTER_VALIDATE_EMAIL)
+            ? (string) $info['email'] : $username.'@oganilirkab.go.id';
+        $ssoId = 'sso:'.$info['sub'];
+
+        try {
+            return DB::transaction(function () use ($info, $username, $semestaUsername, $email, $ssoId, $request) {
+                $matches = User::withTrashed()->where(function ($query) use ($username, $semestaUsername, $email, $ssoId) {
+                    $query->whereIn('username', array_values(array_unique(array_filter([$username, $semestaUsername]))))
+                        ->orWhere('email', $email)
+                        ->orWhere('perangkat_daerah_id', $ssoId);
+                })->lockForUpdate()->get();
+                if ($matches->count() > 1) {
+                    return $this->authFailure('ACCOUNT_CONFLICT', 409);
+                }
+                $user = $matches->first();
+                if ($user && ! $this->restoreAccessibleAccount($user)) {
+                    return $this->authFailure('ACCOUNT_DELETED');
+                }
+                if (! $user) {
+                    $user = new User;
+                    $user->fullname = $info['name'];
+                    $names = explode(' ', $info['name'], 2);
+                    $user->firstname = $names[0];
+                    $user->lastname = $names[1] ?? '';
+                    $user->email = $email;
+                    $user->username = $username;
+                    // Akun SSO tidak punya kata sandi lokal yang diketahui pengguna.
+                    $user->password = bcrypt(Str::random(40));
+                    $user->photo = 'storage/images/default.png';
+                    $user->drive_capacity = 53687091200;
+                    $user->isAdmin = 'false';
+                }
+                // Tandai akun terhubung ke SEMESTA tanpa menimpa ID perangkat daerah lama (login Semesta lama).
+                if (empty($user->perangkat_daerah_id)) {
+                    $user->perangkat_daerah_id = $ssoId;
+                }
+                $user->access = 'true';
+                $user->save();
+
+                $session = app(\App\Services\DeviceSessionService::class)->issue($user, $request);
+                $this->_logActivity('Login ke aplikasi menggunakan SSO Semesta', 'login-semesta-sso', 'web', null, $user);
+
+                return $this->successResponse(['user' => $this->_UserGenerate($user), ...$session], 'Login berhasil');
+            });
+        } catch (\Throwable $exception) {
+            return $this->authException($exception);
+        }
+    }
+
     public function mobileLogin(Request $request)
     {
         return $this->semestaLogin($request, false, true);

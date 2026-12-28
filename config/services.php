@@ -37,5 +37,7 @@ return [
 
     'semesta' => [
         'auto_login_password' => env('SEMESTA_AUTO_LOGIN_PASSWORD', '#OganIlirBangkit!!'),
+        // Endpoint userinfo SSO SEMESTA, dipakai untuk memverifikasi access token dari frontend.
+        'sso_userinfo_url' => env('SEMESTA_SSO_USERINFO_URL'),
     ],
 ];

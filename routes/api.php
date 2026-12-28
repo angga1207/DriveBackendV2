@@ -30,6 +30,7 @@ Route::post('/login', [AuthController::class, 'login']);
 Route::post('/mobile-login', [AuthController::class, 'mobileLogin']);
 Route::post('/auto-login', [AuthController::class, 'autoLogin']);
 Route::post('/login/semesta', [AuthController::class, 'loginSemesta']);
+Route::post('/login/semesta-sso', [AuthController::class, 'loginSemestaSso'])->middleware('throttle:20,1');
 Route::post('/login/google', [AuthController::class, 'loginGoogle']);
 Route::post('/login/apple', [AuthController::class, 'loginApple']);
 
